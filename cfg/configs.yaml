@@ -64,6 +64,7 @@ agi_logger:
         - {topic: /tf_static, latched: true}
         - {topic: /rosout, min_level: 30}        # WARN and above
         - {topic: '/{ns}/camera/image/compressed', thumbnail: {max_hz: 1, width: 320, quality: 70}}
+        - {topic: '/{ns}/splat/preview/compressed', thumbnail: {max_hz: 1, width: 512, quality: 70}}  # surround panorama (AgiSIM splat / agipix_oak)
       diagnostic:                  # full rates for debugging; much larger
         topics:
         - /fmu/out/vehicle_status_v1
@@ -89,6 +90,7 @@ agi_logger:
         - {topic: /tf_static, latched: true}
         - /rosout
         - {topic: '/{ns}/camera/image/compressed', thumbnail: {max_hz: 5, width: 640, quality: 80}}
+        - {topic: '/{ns}/splat/preview/compressed', thumbnail: {max_hz: 5, width: 1024, quality: 80}}
     manifest:
       repos:                       # git commit / branch / dirty of each, recorded in the manifest
       - /workspaces/agipix_control/src/agipix_autonomy

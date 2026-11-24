@@ -100,7 +100,7 @@ a { color: var(--accent); }
       <section id="tab-overview">
         <div class="grid">
           <div style="display:flex;flex-direction:column;gap:12px;min-width:0">
-            <div class="panel"><h3>Camera</h3><img id="cam" alt=""><div class="camnote" id="camnote"></div></div>
+            <div class="panel"><h3>Camera <select id="camtopic" class="hidden" title="Camera topic"></select></h3><img id="cam" alt=""><div class="camnote" id="camnote"></div></div>
             <div class="panel"><h3>Trajectory (top-down) <span class="readout" id="trajro"></span></h3>
               <div class="legend"><span><i style="background:var(--c1)"></i>PX4 local position</span><span><i style="background:var(--c2)"></i>LIOM (aligned to PX4)</span><span id="alignro"></span></div>
               <canvas id="traj"></canvas></div>
@@ -149,7 +149,15 @@ async function openSession(id) {
   $("#title").textContent = id; $("#chips").innerHTML = "loading…";
   const [sum, man] = await Promise.all([getJSON(`api/sessions/${encodeURIComponent(id)}/summary`), getJSON(`api/sessions/${encodeURIComponent(id)}/manifest`)]);
   S = { sum, man, dur: Math.max(sum.duration || 0, ...Object.values(sum.series).map((s) => s.t[s.t.length - 1] || 0)) };
-  renderHeader(); buildCharts(); renderEvents(); renderMission(); setCursor(0);
+  renderHeader(); buildCharts(); renderEvents(); renderMission(); renderCamTopics(); setCursor(0);
+}
+
+// One thumbnail stream at a time: a session can hold several camera topics (e.g. a front camera and
+// the surround panorama), and mixing them by time would flick between views.
+function renderCamTopics() {
+  const topics = [...new Set(S.sum.thumbs.map((t) => t.topic))], sel = $("#camtopic");
+  sel.innerHTML = topics.map((t) => `<option>${esc(t)}</option>`).join("");
+  sel.classList.toggle("hidden", topics.length < 2);
 }
 
 function renderHeader() {
@@ -277,7 +285,8 @@ function drawTraj() {
 }
 
 function drawCam() {
-  const th = S.sum.thumbs, img = $("#cam");
+  const topic = $("#camtopic").value, img = $("#cam");
+  const th = topic ? S.sum.thumbs.filter((t) => t.topic === topic) : S.sum.thumbs;
   img.classList.toggle("hidden", !th.length);
   if (!th.length) { img.removeAttribute("src"); $("#camnote").textContent = "No camera thumbnails in this session."; return; }
   let best = th[0]; for (const t of th) { if (t.t <= cursor) best = t; else break; }
@@ -367,6 +376,7 @@ function tick(now) {
 }
 new ResizeObserver(() => drawAll()).observe($("main"));
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawAll);
+$("#camtopic").addEventListener("change", drawCam);
 loadSessions().catch((e) => { $("#sessions").innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
 </script>
 </body>
