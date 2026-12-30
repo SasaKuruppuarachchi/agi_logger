@@ -63,6 +63,7 @@ agi_logger:
         - {topic: '/{ns}/px4/battery', max_hz: 1}
         - {topic: '/{ns}/px4/gps', max_hz: 2}
         - {topic: '/{ns}/auto/status', max_hz: 2, min_hz: 10, max_gap_s: 1, required: '*/lib/agipix_auto/agipix_auto *'}       # ~600-char string at 20 Hz: full rate only in the diagnostic log
+        - {topic: '/{ns}/auto/state', latched: true}     # who flies, holds and why, commands and their answers
         - {topic: '/{ns}/auto/viz/waypoints', max_hz: 0.2}
         - {topic: '/{ns}/logger/session', latched: true}
         - {topic: /tf_static, latched: true}
@@ -89,6 +90,7 @@ agi_logger:
         - '/{ns}/agiptive_liom/solve/diag'
         - '/{ns}/mocap/odom'
         - '/{ns}/auto/status'
+        - {topic: '/{ns}/auto/state', latched: true}
         - '/{ns}/auto/viz/waypoints'
         - '/{ns}/logger/session'
         - /tf
