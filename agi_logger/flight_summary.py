@@ -1,6 +1,6 @@
-"""Flight-session summary for the log reader: one compact JSON per session, built from its flight log.
+"""Flight-session summary: one compact JSON per session, built from its flight log.
 
-Everything the browser shows comes from here:
+The terminal flight browser and the web page both show this:
 - downsampled time series: PX4 and LIOM position, speed, battery, logger health, LIOM solve health, planner timing;
 - timelines: armed intervals, PX4 navigation mode, mission phase;
 - an event list: arm and disarm, mode and phase changes, vehicle commands and acks, WARN+ rosout, session end;
@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SUMMARY_VERSION = 2
+SUMMARY_VERSION = 3
 MAX_POINTS = 2500
 NAV_STATES = {0: "MANUAL", 1: "ALTCTL", 2: "POSCTL", 3: "AUTO_MISSION", 4: "AUTO_LOITER", 5: "AUTO_RTL",
               10: "ACRO", 12: "DESCEND", 13: "TERMINATION", 14: "OFFBOARD", 15: "STAB", 17: "AUTO_TAKEOFF",
@@ -205,6 +205,9 @@ def build_summary(session_dir: Path) -> Dict[str, Any]:
     if manifest.get("end_reason"):
         b.event(end_t, "INFO" if manifest["end_reason"] == "disarm" else "WARN", "logger",
                 f"session ended: {manifest['end_reason']}")
+    for p in (manifest.get("data_health") or {}).get("problems", []):
+        b.event(max(0.0, float(p["start"]) - t0) if p.get("start") else end_t, "ERROR" if p["severity"] == "bad" else "WARN",
+                "data health", f"{p.get('topic') or p.get('profile') or ''}: {p['text']}")
     for iv in b.arm:
         if iv[1] is None:
             iv[1] = end_t
@@ -282,7 +285,7 @@ def list_sessions(root: Path) -> List[Dict[str, Any]]:
                          if not Path(c["original"]).name.startswith("launch_params_")]
         out.append(dict(id=d.name, start=m.get("start_time_iso"), duration_s=m.get("duration_s"),
                         status=m.get("status"), end_reason=m.get("end_reason"), total_bytes=m.get("total_bytes"),
-                        namespace=m.get("namespace"), host=m.get("host"), profiles=m.get("profiles"),
+                        data_health=(m.get("data_health") or {}).get("status"), namespace=m.get("namespace"), host=m.get("host"), profiles=m.get("profiles"),
                         mission_files=mission_files[:6],
                         dirty=[Path(s["path"]).name for s in m.get("software", []) if s.get("dirty")]))
     return out

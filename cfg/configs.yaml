@@ -9,10 +9,10 @@ agi_logger:
     - /camera/camera/color/camera_info
     - /drone0/camera/image/compressed
     - /drone0/camera/camera_info
-    - /drone0/px4_imu
-    - /drone0/adaptive_lio/state/odom
-    - /drone0/adaptive_lio/odometry_path
-    - /drone0/adaptive_lio/scan
+    - /drone0/px4/imu
+    - /drone0/agiptive_liom/state/odom
+    - /drone0/agiptive_liom/odometry_path
+    - /drone0/agiptive_liom/scan
     - /fmu/out/vehicle_gps_position
     - /tf
     - /tf_static
@@ -43,22 +43,26 @@ agi_logger:
     recorder_stop_timeout_s: 15.0
     segment_s: 10.0               # logs are split into complete 10 s MCAP segments (a crash loses at most one)
     chunk_bytes: 32768            # small zstd chunks so data reaches the disk within seconds
+    # Per topic: max_hz (log rate limit), latched, min_level, thumbnail, depth (DDS queue, default 2000 small / 50 large),
+    # and the data-health rules, judged on the incoming stream before the rate limit:
+    #   min_hz, max_gap_s, required (true, or a glob of a command line: required while that process runs).
+    # The limits fit the drone AND the simulator, which runs at 0.4-1x real time (so its rates are that much lower).
     profiles:
       flight:                      # small: meant to be pulled over Wi-Fi right after landing
         topics:
-        - {topic: /fmu/out/vehicle_status_v1, max_hz: 5}
+        - {topic: /fmu/out/vehicle_status_v1, max_hz: 5, max_gap_s: 3, required: true}
         - {topic: /fmu/out/vehicle_land_detected, max_hz: 5}
-        - {topic: /fmu/out/vehicle_local_position_v1, max_hz: 20}
-        - {topic: /fmu/out/battery_status_v1, max_hz: 1}
+        - {topic: /fmu/out/vehicle_local_position_v1, max_hz: 20, min_hz: 15, max_gap_s: 0.5, required: true}
+        - {topic: /fmu/out/battery_status_v1, max_hz: 1, max_gap_s: 6}
         - {topic: /fmu/out/vehicle_command_ack}
         - {topic: /fmu/in/vehicle_command}
         - {topic: /fmu/in/vehicle_attitude_setpoint_v1, max_hz: 20}
-        - {topic: '/{ns}/agiptive_liom/state/odom', max_hz: 20}
+        - {topic: '/{ns}/agiptive_liom/state/odom', max_hz: 20, min_hz: 50, max_gap_s: 0.5, required: '*/lib/agiptive_liom/agiptive_liom *'}
         - {topic: '/{ns}/agiptive_liom/solve/diag'}
         - {topic: '/{ns}/mocap/odom', max_hz: 20}
         - {topic: '/{ns}/px4/battery', max_hz: 1}
         - {topic: '/{ns}/px4/gps', max_hz: 2}
-        - {topic: '/{ns}/auto/status', max_hz: 2}       # ~600-char string at 20 Hz: full rate only in the diagnostic log
+        - {topic: '/{ns}/auto/status', max_hz: 2, min_hz: 10, max_gap_s: 1, required: '*/lib/agipix_auto/agipix_auto *'}       # ~600-char string at 20 Hz: full rate only in the diagnostic log
         - {topic: '/{ns}/auto/viz/waypoints', max_hz: 0.2}
         - {topic: '/{ns}/logger/session', latched: true}
         - {topic: /tf_static, latched: true}
@@ -71,15 +75,15 @@ agi_logger:
         - /fmu/out/vehicle_status_v1
         - /fmu/out/vehicle_land_detected
         - /fmu/out/vehicle_local_position_v1
-        - /fmu/out/vehicle_odometry
-        - /fmu/out/sensor_combined
+        - {topic: /fmu/out/vehicle_odometry, min_hz: 25, max_gap_s: 0.5}
+        - {topic: /fmu/out/sensor_combined, min_hz: 25, max_gap_s: 0.5}
         - /fmu/out/battery_status_v1
         - /fmu/out/vehicle_command_ack
         - /fmu/in/vehicle_command
         - /fmu/in/vehicle_attitude_setpoint_v1
         - /fmu/in/vehicle_visual_odometry
-        - '/{ns}/livox/imu'
-        - '/{ns}/px4/imu'
+        - {topic: '/{ns}/livox/imu', min_hz: 50, max_gap_s: 0.5}
+        - {topic: '/{ns}/px4/imu', min_hz: 25, max_gap_s: 0.5}
         - '/{ns}/agiptive_liom/state/odom'
         - '/{ns}/agiptive_liom/lio/pose'
         - '/{ns}/agiptive_liom/solve/diag'

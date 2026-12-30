@@ -10,6 +10,9 @@
   files/                     component files written during the flight (LIOM scan logs, traces, mission result)
   recorder_<profile>_stats.json
 
+manifest.json also gets `data_health` (good | warning | bad, with the reasons; rules in data_health.py) and
+`logger_events` (e.g. a log stopped because the disk was nearly full).
+
 The session is announced to the stack in ~/.agi_logger/current_session.json (and on the
 `/<ns>/logger/session` topic by the ROS node), so components can write into it. Starting and
 stopping never block the caller for long: the recorders are separate processes, stopped with SIGINT
@@ -35,10 +38,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__ as AGI_LOGGER_VERSION
+from .data_health import evaluate, topic_specs, verdict
+from .system_monitor import (CRITICAL_RAM_GB, CRITICAL_STORAGE_GB, WARN_STORAGE_GB, get_system_resources, pid_alive)
 
 STATE_DIR = Path.home() / ".agi_logger"
 SESSION_STATE = STATE_DIR / "flight_session.json"
 CURRENT_SESSION = STATE_DIR / "current_session.json"
+FLIGHT_LOG_MIN_STORAGE_GB = 0.5   # the diagnostic log stops at CRITICAL_STORAGE_GB, the small flight log only here
 CONFIG_SUFFIXES = (".yaml", ".yml", ".json", ".toml", ".xml", ".usd", ".usda")
 PARAM_FILE_FLAGS = ("--params-file", "--config_file", "--config-file", "--config", "-c", "config_file", "params_file")
 
@@ -152,6 +158,51 @@ def repair_logs(sdir: Path, log: Callable[[str], None] = print) -> List[Dict[str
     return repairs
 
 
+def _is_recorder(pid: int) -> bool:
+    try:
+        return b"agi_logger.flight_recorder" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
+def bag_counts(bag: Path) -> Optional[Dict[str, int]]:
+    """Messages per topic according to a closed rosbag2 log (None if it has no metadata)."""
+    import yaml
+    try:
+        info = yaml.safe_load((bag / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
+        return {t["topic_metadata"]["name"]: int(t["message_count"]) for t in info["topics_with_message_count"]}
+    except (OSError, KeyError, TypeError, yaml.YAMLError):
+        return None
+
+
+def log_name(profile: str) -> str:
+    return {"flight": "flight_log", "diagnostic": "diag_log"}.get(profile, f"{profile}_log")
+
+
+def read_stats(sdir: Path, profiles: List[str]) -> Dict[str, Any]:
+    return {p: SessionManager._read_json(sdir / f"recorder_{p}_stats.json") for p in profiles}
+
+
+def judge_session(sdir: Path, manifest: Dict[str, Any], profiles_cfg: Dict[str, Any], live: bool = False) -> Dict[str, Any]:
+    """Data-health verdict of a session. live: it is still being recorded; judges what the recorders wrote so far
+    (their statistics are refreshed every 5 s)."""
+    cmdlines = [" ".join(p["cmdline"]) for p in (manifest.get("mission") or {}).get("processes", [])]
+    repaired = {r["file"].split("/")[0] for r in manifest.get("repairs") or []}
+    events = manifest.get("logger_events") or []
+    not_started = {e["profile"] for e in events if not e["started"]}
+    profiles = [p for p in manifest.get("profiles") or [] if p not in not_started]
+    stats = read_stats(sdir, profiles) if live else manifest["recorders"]
+    problems = []
+    for profile in profiles:
+        log_dir = sdir / log_name(profile)
+        counts = None if live or log_dir.name in repaired else bag_counts(log_dir)
+        specs = topic_specs(profiles_cfg.get(profile), str(manifest.get("namespace", "drone0")))
+        problems += evaluate(profile, specs, stats.get(profile) or {}, cmdlines, counts, live)
+    problems += [dict(severity="bad" if e["profile"] == "flight" else "warning", profile=e["profile"], topic=None,
+                      kind="stopped", text=e["text"]) for e in events]
+    return verdict(problems)
+
+
 class SessionManager:
     def __init__(self, cfg: Dict[str, Any], config_path: Path, log: Callable[[str], None] = print) -> None:
         self.cfg = cfg
@@ -160,6 +211,10 @@ class SessionManager:
         self.session_dir: Optional[Path] = None
         self.start_time: Optional[float] = None
         self.recorders: Dict[str, int] = {}
+        self.events: List[Dict[str, Any]] = []
+        self.last_health: Optional[Dict[str, Any]] = None
+        self._warned_storage = False
+        self._reported: set = set()  # problems already announced in this session
         self.namespace = str(cfg.get("namespace", "drone0"))
 
     # ------------------------------------------------------------------ state
@@ -174,7 +229,8 @@ class SessionManager:
     def announce(self) -> Dict[str, Any]:
         info = dict(active=self.active, path=str(self.session_dir) if self.session_dir else None,
                     id=self.session_dir.name if self.session_dir else None, namespace=self.namespace,
-                    start_time=self.start_time, updated=time.time())
+                    start_time=self.start_time, updated=time.time(),
+                    last_data_health=self.last_health)  # verdict of the last closed session
         _atomic_json(CURRENT_SESSION, info)
         return info
 
@@ -190,9 +246,11 @@ class SessionManager:
             return None
         sdir = Path(st.get("session_dir", ""))
         for pid in (st.get("recorders") or {}).values():
-            self._stop_pid(int(pid), wait_s=5.0)
+            if _is_recorder(int(pid)):  # after a reboot the number can belong to any other process
+                self._stop_pid(int(pid), wait_s=5.0)
         if sdir.is_dir():
             self.session_dir, self.start_time, self.recorders = sdir, st.get("start_time"), {}
+            self.events = self._read_manifest(sdir).get("logger_events") or []
             self.log(f"[flight_session] closing session left open by a restart: {sdir}")
             self.stop("recovered_after_restart")
         SESSION_STATE.unlink(missing_ok=True)
@@ -207,11 +265,16 @@ class SessionManager:
         sdir = root / (f"{stamp}_{name}" if name else stamp)
         sdir.mkdir(parents=True, exist_ok=False)
         self.session_dir, self.start_time, self.recorders = sdir, time.time(), {}
+        self.events, self._warned_storage, self._reported = [], False, set()
 
         manifest = self._initial_manifest(trigger)
         _atomic_json(sdir / "manifest.json", manifest)
         self._write_state()
+        too_low = self._too_low()
         for profile in self._profiles():
+            if profile in too_low:
+                self._note(profile, f"{profile} log not started: {too_low[profile]}", started=False)
+                continue
             pid = self._spawn_recorder(profile)
             if pid:
                 self.recorders[profile] = pid
@@ -234,16 +297,73 @@ class SessionManager:
             status="closed", end_reason=end_reason, end_time=end,
             end_time_iso=datetime.fromtimestamp(end).isoformat(timespec="seconds"),
             duration_s=round(end - (self.start_time or end), 1),
-            recorders={p: self._read_json(sdir / f"recorder_{p}_stats.json") for p in self._profiles()},
+            recorders=read_stats(sdir, self._profiles()),
             sizes_bytes={d.name: _dir_size(d) for d in sdir.iterdir() if d.is_dir()},
-            total_bytes=_dir_size(sdir))
+            total_bytes=_dir_size(sdir), logger_events=self.events)
+        try:
+            health = judge_session(sdir, manifest, self.cfg.get("profiles") or {})
+        except Exception as exc:  # a judgement, never a reason to leave the session open
+            health = dict(status="unknown", problems=[dict(severity="warning", profile=None, topic=None, kind="error",
+                                                           text=f"could not be judged: {exc}")])
+        manifest["data_health"] = health
+        self.last_health = dict(session=sdir.name, status=health["status"], problems=len(health["problems"]))
         _atomic_json(sdir / "manifest.json", manifest)
         self.session_dir, self.start_time, self.recorders = None, None, {}
         SESSION_STATE.unlink(missing_ok=True)
         self.announce()
         self.log(f"[flight_session] closed {sdir} ({end_reason}, {manifest['duration_s']} s, "
-                 f"{manifest['total_bytes'] / 1e6:.1f} MB)")
+                 f"{manifest['total_bytes'] / 1e6:.1f} MB), data health: {health['status']}")
+        for p in health["problems"]:
+            self.log(f"[flight_session]   {p['severity']}: {p['topic'] or p['profile'] or ''} {p['text']}")
         return manifest
+
+    # ------------------------------------------------------------------ data health and disk guard
+    def report_new_problems(self) -> None:
+        """During the flight: say it once when a rule is broken, while there is still time to land."""
+        if not self.active:
+            return
+        manifest = self._read_manifest(self.session_dir)
+        for p in judge_session(self.session_dir, manifest, self.cfg.get("profiles") or {}, live=True)["problems"]:
+            key = (p["profile"], p["topic"], p["kind"])
+            if key not in self._reported:
+                self._reported.add(key)
+                self.log(f"[flight_session] DATA {p['severity'].upper()}: {p['topic'] or p['profile']} {p['text']}")
+
+    def _too_low(self) -> Dict[str, str]:
+        """Profiles that must not record now, with the reason. Low disk or memory ends the large diagnostic log first;
+        the flight log (about 5 KB/s) only when the disk is nearly full."""
+        ram, total_ram, _, disk, total_disk, _ = get_system_resources(str(self.session_dir))
+        if total_disk <= 0 or total_ram <= 0:
+            return {}  # could not be read: no reason to stop a log
+        if disk < WARN_STORAGE_GB and not self._warned_storage:
+            self._warned_storage = True
+            self.log(f"[flight_session] WARNING: only {disk:.1f} GB of disk left")
+        out = {}
+        if disk < CRITICAL_STORAGE_GB or ram < CRITICAL_RAM_GB:
+            out["diagnostic"] = f"{disk:.2f} GB disk, {ram:.2f} GB memory left"
+        if disk < FLIGHT_LOG_MIN_STORAGE_GB:
+            out["flight"] = f"{disk:.2f} GB disk left"
+        return out
+
+    def check_resources(self) -> None:
+        """Called every 10 s on the session thread."""
+        if not self.active:
+            return
+        for profile, reason in self._too_low().items():
+            if profile in self.recorders:
+                self._stop_pid(self.recorders.pop(profile), wait_s=float(self.cfg.get("recorder_stop_timeout_s", 15.0)))
+                self._note(profile, f"{profile} log stopped early: {reason}", started=True)
+
+    def _note(self, profile: str, text: str, started: bool) -> None:
+        self.log(f"[flight_session] {text}")
+        self.events.append(dict(time=time.time(), profile=profile, started=started, text=text))
+        try:
+            self._write_state()
+            manifest = self._read_manifest(self.session_dir)
+            manifest["logger_events"] = self.events
+            _atomic_json(self.session_dir / "manifest.json", manifest)
+        except OSError as exc:
+            self.log(f"[flight_session] could not note that in the manifest: {exc}")
 
     # ------------------------------------------------------------------ helpers
     def _profiles(self) -> List[str]:
@@ -303,7 +423,7 @@ class SessionManager:
         return out
 
     def _spawn_recorder(self, profile: str) -> Optional[int]:
-        out_dir = self.session_dir / {"flight": "flight_log", "diagnostic": "diag_log"}.get(profile, f"{profile}_log")
+        out_dir = self.session_dir / log_name(profile)
         cmd = [sys.executable, "-m", "agi_logger.flight_recorder", "--out", str(out_dir),
                "--profile", profile, "--config", str(self.config_path), "--namespace", self.namespace]
         if shutil.which("ionice"):
@@ -326,14 +446,8 @@ class SessionManager:
             return
         deadline = time.time() + wait_s
         while time.time() < deadline:
-            try:
-                if os.waitpid(pid, os.WNOHANG)[0] == pid:
-                    return
-            except ChildProcessError:  # not our child (recovered session): poll its existence
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return
+            if not pid_alive(pid):
+                return
             time.sleep(0.1)
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)

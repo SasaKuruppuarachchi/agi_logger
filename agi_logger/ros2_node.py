@@ -151,9 +151,12 @@ class AutoStartLoggerNode(Node):
             )
 
     def is_recording_active(self) -> bool:
-        return self._manager.is_recording()
+        """Also true during a flight session: a stray 'q' in the log pane must not end the flight log."""
+        return self._manager.is_recording() or (self._session is not None and self._session.active)
 
     def _check_system_resources(self) -> None:
+        if self._session is not None and self._session.active:
+            self._session_worker.submit(self._session_guard)
         if not self._manager.is_recording():
             return
 
@@ -270,12 +273,20 @@ class AutoStartLoggerNode(Node):
             self.get_logger().error(f"flight session start failed: {exc}")
         self._publish_session()
 
+    def _session_guard(self) -> None:
+        try:
+            self._session.check_resources()
+            self._session.report_new_problems()
+        except Exception as exc:
+            self.get_logger().error(f"flight session resource check failed: {exc}")
+
     def _session_stop(self, reason: str) -> None:
         try:
             self._session.stop(reason)
         except Exception as exc:
             self.get_logger().error(f"flight session stop failed: {exc}")
         self._publish_session()
+        self._print_disarmed_instructions()
 
     def _session_on_arm(self, armed: bool, state_info: str) -> None:
         if self._session is None:
@@ -333,12 +344,15 @@ def run_autostart_node(config_path: Path, overrides: Optional[Dict[str, Any]] = 
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.1)
 
-            # Check keyboard input during disarmed state
-            if is_tty and not node.is_recording_active():
+            # Keys work only while nothing is recorded. In flight they are read and thrown away: left in the buffer,
+            # a stray 'q' would quit the logger right after landing.
+            if is_tty:
                 readable, _, _ = select.select([sys.stdin], [], [], 0.0)
                 if readable:
-                    char = sys.stdin.read(1)
-                    if char in ("m", "M"):
+                    char = os.read(sys.stdin.fileno(), 1).decode(errors="ignore")
+                    if node.is_recording_active():
+                        print(f"{LIGHT_GRAY}Recording: key ignored (Ctrl-C stops the logger).{RESET}")
+                    elif char in ("m", "M"):
                         node.get_logger().info("Option 'm' pressed: returning to main menu...")
                         action = "menu"
                         break

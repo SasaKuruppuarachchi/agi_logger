@@ -6,6 +6,7 @@ import getpass
 import os
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,6 +58,9 @@ def _clear_screen() -> None:
 
 
 def _print_title() -> None:
+    if shutil.get_terminal_size().lines < 34:  # the full banner would push the menu off the screen
+        print(f"\n{BOLD}{ORANGE}AGIPIX LOGGER{RESET}  {LIGHT_GRAY}{__version__}{RESET}\n")
+        return
     title_lines = [
         "      █████╗  ██████╗ ██╗██████╗ ██╗██╗  ██╗ ",
         "     ██╔══██╗██╔════╝ ██║██╔══██╗██║╚██╗██╔╝ ",
@@ -326,6 +330,16 @@ def _topics_selection_flow(config_path: Path, config: Dict[str, Any]) -> bool:
             return True
 
 
+def _section_entries(config: Dict[str, Any], section_key: str) -> List[Tuple[str, Any]]:
+    """Editable (key, value) pairs of a config section."""
+    section: Any = config
+    for part in section_key.split("."):
+        section = section.get(part, {}) if isinstance(section, dict) else {}
+    if section_key == "agi_logger.flight_session":  # topic profiles and manifest lists are edited in the file
+        return [(f"{section_key}.{k}", v) for k, v in section.items() if not isinstance(v, (dict, list))]
+    return list(iter_nested_keys(section, section_key))
+
+
 def _settings_menu(config_path: Path, start_section: str | None = None) -> None:
     config = _load_config(config_path)
     dirty_keys: Set[str] = set()
@@ -344,18 +358,16 @@ def _settings_menu(config_path: Path, start_section: str | None = None) -> None:
             print(f"\n{BOLD}{CYAN}Settings Menu{RESET}")
             print(f"{GREEN}1){RESET} Edit logger settings")
             print(f"{GREEN}2){RESET} Edit TCP transfer settings")
-            print(f"{GREEN}3){RESET} Save configuration")
-            print(f"{GREEN}4){RESET} Back")
+            print(f"{GREEN}3){RESET} Edit flight log settings")
+            print(f"{GREEN}4){RESET} Save configuration")
+            print(f"{GREEN}5){RESET} Back")
             choice = input(f"{BOLD}Select option:{RESET} ").strip()
 
-        if choice in {"1", "2", "2_server", "2_client"}:
-            if choice == "1":
-                section_key = "agi_logger.logger"
-                current_section = "logger"
-                section = config
-                for part in section_key.split("."):
-                    section = section.get(part, {}) if isinstance(section, dict) else {}
-                entries = list(iter_nested_keys(section, section_key))
+        if choice in {"1", "2", "3", "2_server", "2_client"}:
+            if choice in {"1", "3"}:
+                section_key = "agi_logger.logger" if choice == "1" else "agi_logger.flight_session"
+                current_section = "logger" if choice == "1" else "flight_log"
+                entries = _section_entries(config, section_key)
             else:
                 if choice in {"2_server", "2_client"}:
                     mode_choice = "server" if choice == "2_server" else "client"
@@ -369,10 +381,7 @@ def _settings_menu(config_path: Path, start_section: str | None = None) -> None:
                         continue
                 current_section = f"tcp_{mode_choice}"
                 section_key = f"agi_logger.tcp_file_communication.{mode_choice}"
-                section = config
-                for part in section_key.split("."):
-                    section = section.get(part, {}) if isinstance(section, dict) else {}
-                entries = list(iter_nested_keys(section, section_key))
+                entries = _section_entries(config, section_key)
 
             if not entries:
                 print("No editable keys found in section")
@@ -393,7 +402,7 @@ def _settings_menu(config_path: Path, start_section: str | None = None) -> None:
                 for idx, (display_name, full_key, value) in enumerate(display_entries, start=1):
                     val_str = _format_display_value(value)
                     color = YELLOW if full_key in dirty_keys else LIGHT_GRAY
-                    print(f"{CYAN}{idx:2d}){RESET} {display_name:<20} = {color}{val_str}{RESET}")
+                    print(f"{CYAN}{idx:2d}){RESET} {display_name:<24} = {color}{val_str}{RESET}")
 
                 print(f"\n{LIGHT_GRAY}Press Enter to go back to the previous menu.{RESET}")
                 raw_index = input(f"{BOLD}Select number to edit:{RESET} ").strip()
@@ -431,10 +440,7 @@ def _settings_menu(config_path: Path, start_section: str | None = None) -> None:
                         changed = _topics_selection_flow(config_path, config)
                         if changed:
                             dirty_keys.add(full_key)
-                            section = config
-                            for part in section_key.split("."):
-                                section = section.get(part, {}) if isinstance(section, dict) else {}
-                            entries = list(iter_nested_keys(section, section_key))
+                            entries = _section_entries(config, section_key)
                         continue
 
                 print(f"\n{YELLOW}Editing{RESET} {BOLD}{display_name}{RESET}")
@@ -458,22 +464,19 @@ def _settings_menu(config_path: Path, start_section: str | None = None) -> None:
                 dirty_keys.add(full_key)
 
                 # Refresh entries with updated values
-                section = config
-                for part in section_key.split("."):
-                    section = section.get(part, {}) if isinstance(section, dict) else {}
-                entries = list(iter_nested_keys(section, section_key))
+                entries = _section_entries(config, section_key)
                 print(f"{GREEN}Value updated successfully.{RESET}")
                 time.sleep(0.5)
 
             if is_shortcut_flow:
                 return
 
-        elif choice == "3":
+        elif choice == "4":
             save_raw_config(config, config_path)
             dirty_keys.clear()
             print(f"{GREEN}Saved changes to {config_path}{RESET}")
             time.sleep(1)
-        elif choice == "4":
+        elif choice == "5":
             if dirty_keys:
                 save_prompt = input(f"{YELLOW}You have unsaved changes. Save before returning? [Y/n]:{RESET} ").strip().lower()
                 if save_prompt in {"", "y", "yes"}:
@@ -801,6 +804,10 @@ def _list_bag_dirs(path: str) -> List[str]:
     return sorted([p.name for p in base.iterdir() if p.is_dir()])
 
 
+def _has_bag(path: Path) -> bool:
+    return (path / "metadata.yaml").exists() or any(path.glob("*.mcap")) or any(path.glob("*.db3"))
+
+
 def _curses_multiselect(
     options: List[str],
     sizes: List[str],
@@ -1027,7 +1034,7 @@ def _tcp_run(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unsupported tcp mode: {mode}")
 
 
-def _tcp_server_flow(config_path: Path) -> None:
+def _tcp_server_flow(config_path: Path, preselected: Optional[List[Path]] = None) -> None:
     config = _load_config(config_path)
     logger_cfg = config.get("agi_logger", {}).get("logger", {})
     tcp_cfg = config.get("agi_logger", {}).get("tcp_file_communication", {})
@@ -1037,7 +1044,10 @@ def _tcp_server_flow(config_path: Path) -> None:
     port = int(server_cfg.get("port", 6000))
     default_dir = str(logger_cfg.get("bag_path") or server_cfg.get("file_path") or "/workspaces/logging/test_bags")
 
-    selected_paths, chosen_dir = _select_bags_interactive(_choose_transfer_root(config, default_dir))
+    if preselected:
+        selected_paths, chosen_dir = preselected, str(preselected[0].parent)
+    else:
+        selected_paths, chosen_dir = _select_bags_interactive(_choose_transfer_root(config, default_dir))
     if not selected_paths:
         return
 
@@ -1519,7 +1529,7 @@ def _play_menu(
     last_played: str | None = None
 
     while True:
-        options = _list_bag_dirs(bag_path)
+        options = [d for d in _list_bag_dirs(bag_path) if _has_bag(Path(bag_path).expanduser() / d)]
         title = f"Select a bag to play (path: {bag_path})"
         hint = "UP/DOWN: select | Enter: select bag | t: toggle clock | c: change dir | q: back (press 'q' during play to stop)"
         last_index = options.index(last_played) if last_played in options else None
@@ -1591,9 +1601,84 @@ def _play_command(args: argparse.Namespace) -> int:
     )
 
 
+def _flights_root(config_path: Path) -> Path:
+    cfg = _load_config(config_path)["agi_logger"].get("flight_session") or {}
+    return Path(str(cfg.get("session_path", "~/agi_flights"))).expanduser()
+
+
+def _flights_command(args: argparse.Namespace) -> int:
+    from . import flight_views as views
+    from .flights_ui import FlightsUI, is_interactive, print_list, print_session, start_screen
+
+    root = Path(args.root).expanduser() if args.root else _flights_root(args.config)
+    sdir = views.find_session(root, args.session) if args.session else None
+    if args.session and sdir is None:
+        print(f"{RED}No flight '{args.session}' in {root}{RESET}")
+        return 1
+    if args.plain or not is_interactive():
+        if sdir:
+            print_session(views.load_session(sdir))
+        else:
+            print_list(views.load_sessions(root), root)
+        return 0
+
+    ui = FlightsUI(root, sdir)
+    while True:
+        action = start_screen(ui)
+        if action is None:
+            return 0
+        chosen = ui.selected_dirs()
+        print("\033[2J\033[H", end="", flush=True)
+        try:
+            if action == "send":
+                _tcp_server_flow(args.config, chosen)
+            elif action == "play":
+                _play_menu(args.config, str(chosen[0]))
+            elif action == "web":
+                _open_web_page(ui.root, chosen[0].name)
+            elif action == "folder":
+                new = input_path("\nFolder with flights (Tab completes): ").strip()
+                if new and Path(new).expanduser().is_dir():
+                    ui = FlightsUI(Path(new).expanduser().resolve())
+                elif new:
+                    print(f"{RED}Not a folder: {new}{RESET}")
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+
+
+def _open_web_page(root: Path, session: str = "") -> None:
+    try:
+        from .reader.server import serve
+    except ImportError:
+        print(f"{YELLOW}The optional web page is not installed.{RESET}")
+        time.sleep(1.5)
+        return
+    print(f"\n{BOLD}{CYAN}Web page for the flights (optional, adds the camera pictures){RESET}")
+    lan = input("Allow other computers on the network to open it? [y/N]: ").strip().lower().startswith("y")
+    try:
+        serve(root, "0.0.0.0" if lan else "127.0.0.1", session=session)
+    except OSError as exc:
+        print(f"{RED}Could not start it: {exc}{RESET}")
+        time.sleep(2)
+
+
+def _check_command(args: argparse.Namespace) -> int:
+    try:
+        from .topic_check import run_check
+    except ImportError as exc:
+        print(f"{RED}ROS 2 is not available here ({exc}). Run this in the ROS container.{RESET}")
+        return 1
+    return run_check(args.config, args.seconds, args.diagnostic, args.namespace, args.session_path)
+
+
 def _reader_command(args: argparse.Namespace) -> int:
-    from .reader.server import default_root, serve
-    root = Path(args.root).expanduser() if args.root else default_root(args.config)
+    try:
+        from .reader.server import serve
+    except ImportError:
+        print(f"{YELLOW}The optional web page is not installed. Use: agi-logger flights{RESET}")
+        return 1
+    root = Path(args.root).expanduser() if args.root else _flights_root(args.config)
     if not root.is_dir():
         print(f"{RED}No flight sessions folder: {root}{RESET}")
         return 1
@@ -1603,17 +1688,31 @@ def _reader_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_menu_status(config_path: Path) -> None:
+    """What is going on, above the menu. Never stops the menu from opening."""
+    from .flight_views import print_lines, status_lines
+    try:
+        manager = _get_manager(config_path)
+        bag = manager.status().bag_name if manager.is_recording() else None
+        print_lines(status_lines(_flights_root(config_path), bag))
+    except Exception as exc:
+        print(f"{LIGHT_GRAY}status not available: {exc}{RESET}")
+    print()
+
+
 def _interactive_menu(parser: argparse.ArgumentParser, config_path: Path) -> int:
     while True:
         try:
             _clear_screen()
             _print_title()
-            print(f"{GREEN}1){RESET} Record")
-            print(f"{GREEN}2){RESET} Transfer")
-            print(f"{GREEN}3){RESET} Play")
-            print(f"{GREEN}4){RESET} Flight log reader (browser)")
-            print(f"{GREEN}5){RESET} Settings")
-            print(f"{GREEN}6){RESET} Exit")
+            _print_menu_status(config_path)
+            print(f"{GREEN}1){RESET} Record a bag        {LIGHT_GRAY}manual recording, or wait for arming{RESET}")
+            print(f"{GREEN}2){RESET} Transfer            {LIGHT_GRAY}send or receive bags and flights{RESET}")
+            print(f"{GREEN}3){RESET} Play a bag")
+            print(f"{GREEN}4){RESET} Flights             {LIGHT_GRAY}verdict, charts, events, topics{RESET}")
+            print(f"{GREEN}5){RESET} Check before flight {LIGHT_GRAY}are the logged topics there and steady?{RESET}")
+            print(f"{GREEN}6){RESET} Settings")
+            print(f"{GREEN}7){RESET} Exit")
             choice = input(f"\n{BOLD}Select option:{RESET} ").strip()
         except KeyboardInterrupt:
             print("\nExiting.")
@@ -1655,22 +1754,22 @@ def _interactive_menu(parser: argparse.ArgumentParser, config_path: Path) -> int
             args.func(args)
             continue
 
-        if choice == "4":
+        if choice in {"4", "5"}:
+            args = parser.parse_args(["--config", str(config_path), "flights" if choice == "4" else "check"])
             try:
-                lan = input("Allow other computers on the network to open it? [y/N]: ").strip().lower().startswith("y")
+                args.func(args)
+                if choice == "5":
+                    input(f"\n{LIGHT_GRAY}Press Enter to continue...{RESET}")
             except KeyboardInterrupt:
-                continue
-            argv = ["--config", str(config_path), "reader"] + (["--host", "0.0.0.0"] if lan else [])
-            args = parser.parse_args(argv)
-            args.func(args)
+                pass
             continue
 
-        if choice == "5":
+        if choice == "6":
             args = parser.parse_args(["--config", str(config_path), "settings"])
             args.func(args)
             continue
 
-        if choice == "6" or choice.lower() in {"q", "exit", "quit"}:
+        if choice == "7" or choice.lower() in {"q", "exit", "quit"}:
             return 0
 
         continue
@@ -1757,11 +1856,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     play_parser.set_defaults(func=_play_command)
 
-    reader_parser = subparsers.add_parser("reader", help="Browse flight sessions in a web browser")
+    flights_parser = subparsers.add_parser("flights", help="Browse the recorded flights: verdict, charts, events, topics")
+    flights_parser.add_argument("session", nargs="?", help="open this flight: 'last', a name or the start of one, or a folder")
+    flights_parser.add_argument("--plain", action="store_true", help="print instead of the interactive view")
+    flights_parser.add_argument("--root", type=Path, help="flight-session folder (default: flight_session.session_path)")
+    flights_parser.set_defaults(func=_flights_command)
+
+    reader_parser = subparsers.add_parser("reader", help="Optional web page for the flights (adds camera pictures)")
     reader_parser.add_argument("--root", type=Path, help="flight-session folder (default: flight_session.session_path)")
     reader_parser.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to allow other computers")
     reader_parser.add_argument("--port", type=int, default=8080)
     reader_parser.set_defaults(func=_reader_command)
+
+    check_parser = subparsers.add_parser("check", help="Before a flight: are the logged topics there and steady?")
+    check_parser.add_argument("--seconds", type=float, default=10.0, help="how long to watch")
+    check_parser.add_argument("--diagnostic", action="store_true", help="also check the diagnostic log's topics")
+    check_parser.add_argument("--namespace", help="drone namespace (overrides flight_session.namespace)")
+    check_parser.add_argument("--session-path", help="flight-session folder (overrides flight_session.session_path)")
+    check_parser.set_defaults(func=_check_command)
 
     tcp_parser = subparsers.add_parser("tcp", help="TCP file transfer")
     tcp_sub = tcp_parser.add_subparsers(dest="tcp_cmd", required=True)
@@ -1806,7 +1918,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    _print_title()
     if not args.command:
         exit_code = _interactive_menu(parser, args.config)
         raise SystemExit(exit_code)

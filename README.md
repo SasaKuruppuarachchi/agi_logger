@@ -61,6 +61,9 @@
 | **Stop Active Background Recording** | `agi-logger record stop` |
 | **Query Recording Status & PID** | `agi-logger record status` |
 | **Autonomous Drone Arming Logger** | `agi-logger ros2 autostart` |
+| **Check the logged topics before a flight** | `agi-logger check` |
+| **Look at the flights (verdict, charts, events, topics)** | `agi-logger flights` |
+| **Print the last flight as text** | `agi-logger flights last --plain` |
 | **Record with Custom Config File** | `agi-logger --config /path/to/custom_configs.yaml record start` |
 
 ---
@@ -108,16 +111,16 @@ The catalogue provides standard topic mappings configured for Agipix robotics pl
 | `rgb1_image_raw` | `/rgb1/image_raw` | `sensor_msgs/msg/Image` |
 | `rgb1_camera_info` | `/rgb1/camera_info` | `sensor_msgs/msg/CameraInfo` |
 | `px4_sensor_combined` | `/fmu/out/sensor_combined` | `px4_msgs/msg/SensorCombined` |
-| `px4_imu_processed` | `/drone0/px4_imu` | `sensor_msgs/msg/Imu` |
-| `LIO_odometry` | `/drone0/adaptive_lio/state/odom` | `nav_msgs/msg/Odometry` |
-| `LIO_path` | `/drone0/adaptive_lio/odometry_path` | `nav_msgs/msg/Path` |
-| `LIO_sparce_cloud` | `/drone0/adaptive_lio/scan_sparce` | `sensor_msgs/msg/PointCloud2` |
-| `LIO_map_cloud` | `/drone0/adaptive_lio/map_cloud` | `sensor_msgs/msg/PointCloud2` |
-| `LIO_dence_cloud` | `/drone0/adaptive_lio/scan` | `sensor_msgs/msg/PointCloud2` |
+| `px4_imu_processed` | `/drone0/px4/imu` | `sensor_msgs/msg/Imu` |
+| `LIO_odometry` | `/drone0/agiptive_liom/state/odom` | `nav_msgs/msg/Odometry` |
+| `LIO_path` | `/drone0/agiptive_liom/odometry_path` | `nav_msgs/msg/Path` |
+| `LIO_sparce_cloud` | `/drone0/agiptive_liom/scan_sparse` | `sensor_msgs/msg/PointCloud2` |
+| `LIO_map_cloud` | `/drone0/agiptive_liom/map` | `sensor_msgs/msg/PointCloud2` |
+| `LIO_dence_cloud` | `/drone0/agiptive_liom/scan` | `sensor_msgs/msg/PointCloud2` |
 | `gps_global` | `/fmu/out/vehicle_gps_position` | `px4_msgs/msg/VehicleGpsPosition` |
 | `odom_pushed_to_px4` | `/fmu/in/vehicle_visual_odometry` | `px4_msgs/msg/VehicleVisualOdometry` |
 | `control_mode` | `/fmu/out/vehicle_control_mode` | `px4_msgs/msg/VehicleControlMode` |
-| `vehicle_status` | `/fmu/out/vehicle_status` | `px4_msgs/msg/VehicleStatus` |
+| `vehicle_status` | `/fmu/out/vehicle_status_v1` | `px4_msgs/msg/VehicleStatus` |
 | `inflated_voxel_map` | `/occupancy_map/inflated_voxel_map` | `sensor_msgs/msg/PointCloud2` |
 | `self_localization_pose`| `/drone0/self_localization/pose` | `geometry_msgs/msg/PoseStamped` |
 | `navigation_goal` | `/navigation_runner/goal` | `visualization_msgs/msg/MarkerArray` |
@@ -132,14 +135,14 @@ The catalogue provides standard topic mappings configured for Agipix robotics pl
 ## ✈️ Flight Sessions (flight log + optional diagnostic log)
 
 Every arm → disarm of the drone becomes one **flight session**. It runs alongside the rosbag recording above and is
-independent of it (the bag recording is unchanged). Enable it with `flight_session.enabled` in `cfg/configs.yaml`.
+independent of it. Enable it with `flight_session.enabled` in `cfg/configs.yaml`.
 The armed state comes from `logger.auto_start_topic` (`/fmu/out/vehicle_status_v1`).
 
 ```
 <flight_session.session_path>/<YYYYmmdd_HHMMSS>[_<name>]/
   manifest.json          drone, host, times, how it ended, git commit/branch/dirty of the stack repos, mission
                          (command lines of the stack's processes, AGIPIX_* environment, config files they use),
-                         recorder stats, repairs, collected files, sizes
+                         recorder stats, repairs, collected files, sizes, data-health verdict
   config/                copies of the config files from those command lines (+ this logger's config)
   flight_log/            curated, rate-limited MCAP (profile `flight`): PX4 state and commands, LIOM odometry and
                          health, mission status, battery, WARN+ rosout, 1 Hz camera thumbnails, logger health
@@ -152,9 +155,19 @@ The armed state comes from `logger.auto_start_topic` (`/fmu/out/vehicle_status_v
   log browser.
 - **Non-blocking:**
   - Each profile is recorded by its own low-priority process (`nice`, `ionice`).
-  - Callbacks only rate-limit and queue serialized messages; a full queue drops and counts, never waits.
+  - The reading loop only checks, rate-limits and queues serialized messages; a full queue drops and counts, never
+    waits.
   - Session start and stop run off the ROS thread.
 - **Robust:**
+  - A slow or stalled recorder catches up without loss: DDS queues hold 2000 small messages per topic. If the whole
+    process is frozen, DDS is too, and only the kernel's socket buffer helps: about 1 s at 1260 msg/s (measured on
+    x86). Longer freezes lose data and are reported. Messages are stored with their send time, so the catch-up does
+    not shift them.
+  - This holds for Cyclone DDS (`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`). With Fast DDS, freezes of 0.6 s already lost
+    messages in the same test (2.9 % over six freezes), and the verdict stayed `good` because each gap was shorter than
+    `max_gap_s`.
+  - Low disk (under 2 GB) or memory (under 0.3 GB) stops the diagnostic log; the flight log continues until 0.5 GB of
+    disk is left. Both are noted in the manifest (`logger_events`).
   - Logs are written in small zstd chunks and split into complete 10 s MCAP segments (`segment_s`), so a crash or
     power loss costs at most the open segment.
   - On the next start the logger closes an interrupted session (`end_reason: recovered_after_restart`), salvages
@@ -166,11 +179,59 @@ The armed state comes from `logger.auto_start_topic` (`/fmu/out/vehicle_status_v
   streaming transfer.
 
 Profiles are lists of topics: a plain string, or a dict with `max_hz`, `latched`, `min_level` (rosout) or
-`thumbnail: {max_hz, width, quality}`. `{ns}` expands to `flight_session.namespace`.
+`thumbnail: {max_hz, width, quality}`, `depth` (DDS queue) and the data-health rules below. `{ns}` expands to
+`flight_session.namespace`.
 
-### Flight log reader (browser)
+### Data health
 
-`agi-logger reader` (or main menu → **4 Flight log reader**) serves the flight sessions to a web browser:
+Every session ends with a verdict on the recorded data: `good`, `warning` or `bad`, with the reasons. It is in
+`manifest.json` (`data_health`), in `agi-logger flights`, in the logger's output (also during the flight, as `DATA WARNING`), and
+(for the last closed session) on `/<ns>/logger/session`. Optional rules per topic in the profile:
+
+| key | meaning |
+| :--- | :--- |
+| `min_hz` | lowest acceptable rate, over 5 s windows |
+| `max_gap_s` | longest acceptable silence; a topic that dies in flight counts until the end of the log |
+| `required` | `true`, or a glob of a command line: required while that process runs |
+
+- The rules are applied to every incoming message, before `max_hz`, using the publisher's send time.
+- A broken rule is `bad` on a required topic and a `warning` on any other.
+- Always `bad`: lost messages (`overflow`: the recorder fell behind; `dropped`: its own queue was full), a recorder
+  that did not finish, and a file that holds fewer messages than were written.
+- The worst gap, lowest rate and recorder lag of every topic are kept in `recorder_<profile>_stats.json`, with or
+  without rules.
+- Not covered: a loss shorter than `max_gap_s` on the publisher's side, and the content of the messages.
+
+`agi-logger check [--seconds 10] [--diagnostic]` applies the same rules to live data before a flight. It also
+checks the disk and that the flight logger runs, and lists manual-bag topics that nobody publishes. Exit code 1 means
+`bad`. It is advice only: it never blocks arming or recording.
+
+### Reading flights in the terminal
+
+`agi-logger flights` (or main menu → **4 Flights**) lists the flights with their data verdict. Enter opens one:
+
+| page | content |
+| :--- | :--- |
+| 1 Overview | verdict and reasons, armed / mode / phase strips, charts (altitude, speed, battery, load, temperature), path from above, LIOM vs PX4 |
+| 2 Events | arm, disarm, modes, commands, warnings, recorder problems; `l` filters by level |
+| 3 Topics | rate, worst gap, delay, logged and lost messages per topic; live while the flight is recorded |
+| 4 Setup | software commits, config files, processes, repairs |
+
+- **Keys:** `s` send over TCP (all flights marked with Space), `p` play, `w` web page, `c` other folder, `n`/`b` older or
+  newer flight, `q` back.
+- **Direct:** `agi-logger flights last`, or a name, a part of it, or a folder. `--plain`, or output into a pipe or file,
+  prints the same content as text.
+- **ROS:** the list, topics and setup work without it. Charts and events need ROS once per flight; the result is kept in
+  `<session>/.reader/`.
+- **Main menu:** shows if the flight logger is waiting, recording or not running, the verdict of the last flight, and the
+  free disk space.
+- **Logger terminal:** keys pressed during a flight are ignored, so a stray `q` or `m` cannot end the log. Ctrl-C still
+  stops the logger.
+
+### Web page (optional)
+
+Everything above works without it, and the `agi_logger/reader/` package may be absent. It adds the camera pictures and a
+time cursor that links all charts. `agi-logger reader` (or `w` in a flight) serves the flight sessions at
 http://localhost:8080/. Use `--host 0.0.0.0` to open it from a laptop on the drone's network, and `--root` for
 another sessions folder.
 
@@ -199,6 +260,8 @@ Checks:
 - `python3 tests/integration/arm_cycle_check.py [--crash]`: end to end with a fake PX4 on an isolated ROS
   domain. Covers the arm cycle, rate limits, thumbnails, the manifest, and with `--crash` a SIGKILL of the logger
   and recorders mid-flight plus recovery.
+- `python3 tests/integration/recorder_equivalence.py [--repeat 3]`: counts what the flight recorder and a plain
+  `ros2 bag record` lose when idle, stalled, and on a busy core (about 55 s per case).
 
 ## 🛠️ Architecture & Subsystems
 
@@ -216,6 +279,7 @@ graph TD
 ```
 
 ### 1. Recording Engine (`RecorderManager`)
+- **Recorder Output Kept**: the output of a background `ros2 bag record` is saved as `recorder.log` in the bag (next to the bag while recording).
 - **Process Group Isolation**: Executes `ros2 bag record` with `start_new_session=True` so that interrupting or terminating recording safely cleans up all child processes.
 - **Storage & Compression**: Native support for `MCAP` storage plugin, `zstd` compression, QoS profile overrides (`--qos-profile-overrides-path`), and maximum duration/size split limits.
 - **Metadata Injection**: Generates an atomic `metadata.json` containing operator credentials, hostname, Git commit hash, flight tags, and timestamps.
@@ -262,7 +326,7 @@ agi_logger:
       - /drone0/platform/info
       - /tf
       - /tf_static
-      - /drone0/adaptive_lio/state/odom
+      - /drone0/agiptive_liom/state/odom
     topics_regex: ""                           # Optional regular expression matching topics
     exclude_regex: ""                          # Optional regular expression for topics to ignore
     qos_settings: cfg/qos_profiles.yaml        # Sensor QoS overrides

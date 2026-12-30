@@ -125,6 +125,8 @@ const fmtT = (t) => { const m = Math.floor(t / 60), s = t - 60 * m; return (m ? 
 const fmtB = (b) => b == null ? "?" : b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e3).toFixed(0) + " kB";
 const reasonBadge = (r) => r === "disarm" ? `<span class="badge b-ok">disarm</span>` : r ? `<span class="badge b-warn">${esc(r)}</span>` : `<span class="badge b-mut">open</span>`;
 
+const healthBadge = (h) => h ? `<span class="badge ${{ good: "b-ok", warning: "b-warn", bad: "b-err" }[h] || "b-mut"}" title="recorded data: timing, gaps, missing topics">data ${esc(h)}</span>` : "";
+
 let S = null, sid = null, cursor = 0, playing = false, lastFrame = 0, charts = [];
 
 async function getJSON(u) { const r = await fetch(u); if (!r.ok) throw new Error(await r.text()); return r.json(); }
@@ -135,7 +137,7 @@ async function loadSessions() {
   if (!list.length) { el.innerHTML = `<div class="empty">No sessions yet.</div>`; return; }
   el.innerHTML = list.map((s) => `<div class="sess" data-id="${esc(s.id)}">
     <div class="id">${esc(s.id)}</div>
-    <div class="meta">${reasonBadge(s.end_reason)} ${s.duration_s != null ? fmtT(s.duration_s) : ""} · ${fmtB(s.total_bytes)}${s.dirty && s.dirty.length ? ` · <span class="badge b-warn" title="uncommitted changes">dirty: ${esc(s.dirty.join(", "))}</span>` : ""}</div>
+    <div class="meta">${reasonBadge(s.end_reason)} ${healthBadge(s.data_health)} ${s.duration_s != null ? fmtT(s.duration_s) : ""} · ${fmtB(s.total_bytes)}${s.dirty && s.dirty.length ? ` · <span class="badge b-warn" title="uncommitted changes">dirty: ${esc(s.dirty.join(", "))}</span>` : ""}</div>
     <div class="meta">${esc((s.mission_files || []).join(", "))}</div></div>`).join("");
   el.querySelectorAll(".sess").forEach((d) => d.addEventListener("click", () => openSession(d.dataset.id)));
   const [want, wantTab] = decodeURIComponent(location.hash.slice(1)).split("/");
@@ -332,7 +334,9 @@ function renderMission() {
   const cfgs = ((m.mission || {}).config_files || []).map((c) => `<tr><td><a href="${f(c.copy)}" target="_blank">${esc(c.original.split("/").pop())}</a></td><td class="mono">${esc(c.original)}</td></tr>`).join("");
   const coll = (m.files_collected || []).map((c) => `<tr><td><a href="${f(c.copy)}" target="_blank">${esc(c.original.split("/").pop())}</a></td><td class="mono">${esc(c.original)}</td><td class="num">${fmtB(c.bytes)}</td></tr>`).join("");
   const rec = Object.entries(m.recorders || {}).flatMap(([prof, st]) => Object.entries(st.topics || {}).map(([t, v]) =>
-    `<tr><td>${esc(prof)}</td><td class="mono">${esc(t)}</td><td class="num">${v.written}</td><td class="num">${v.throttled}</td><td class="num">${v.dropped ? `<span class="badge b-err">${v.dropped}</span>` : 0}</td></tr>`)).join("");
+    `<tr><td>${esc(prof)}</td><td class="mono">${esc(t)}</td><td class="num">${v.written}</td><td class="num">${v.throttled}</td><td class="num">${v.dropped || v.overflow ? `<span class="badge b-err">${v.dropped || ""}${v.overflow ? ` queue overflow ×${v.overflow}` : ""}</span>` : 0}</td><td class="num">${v.timing && v.timing.hz != null ? v.timing.hz.toFixed(1) : ""}</td><td class="num">${v.timing && v.timing.received > 1 ? v.timing.worst_gap_s.toFixed(2) + " s" : ""}</td></tr>`)).join("");
+  const dh = m.data_health;
+  const health = ((dh || {}).problems || []).map((p) => `<tr><td><span class="badge ${p.severity === "bad" ? "b-err" : "b-warn"}">${esc(p.severity)}</span></td><td>${esc(p.profile || "")}</td><td class="mono">${esc(p.topic || "")}</td><td>${esc(p.text)}</td></tr>`).join("");
   const missing = Object.entries(m.recorders || {}).flatMap(([p, st]) => (st.missing || []).map((t) => `${p}: ${t}`));
   const sec = (title, head, body) => `<div class="panel" style="margin-bottom:12px"><h3>${title}</h3>${body ? `<table><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>` : `<div class="camnote">none</div>`}</div>`;
   $("#mission").innerHTML =
@@ -342,11 +346,12 @@ function renderMission() {
       <tr><th>sizes</th><td colspan="3">${Object.entries(m.sizes_bytes || {}).map(([k, v]) => `${esc(k)} ${fmtB(v)}`).join(" · ")}</td></tr>
       <tr><th>files</th><td colspan="3"><a href="${f("manifest.json")}" target="_blank">manifest.json</a>${(m.repairs || []).length ? ` · repairs: ${esc(m.repairs.map((r) => r.file + " " + r.action).join(", "))}` : ""}${missing.length ? ` · <span class="badge b-warn">not recorded</span> ${esc(missing.join(", "))}` : ""}</td></tr>
     </tbody></table></div>` +
+    (dh ? sec(`Data health ${healthBadge(dh.status)}`, ["", "log", "topic", "problem"], health) : "") +
     sec("Software", ["repository", "commit", "branch", ""], sw) +
     sec("Config files used", ["file", "original path"], cfgs) +
     sec("Stack processes", ["pid", "command line", "environment"], procs) +
     sec("Files written during the flight", ["file", "original path", "size"], coll) +
-    sec("Recorder statistics", ["profile", "topic", "written", "throttled", "dropped"], rec);
+    sec("Recorder statistics", ["profile", "topic", "written", "throttled", "dropped", "Hz in", "worst gap"], rec);
 }
 
 /* ---------------------------------------------------------------- controls */

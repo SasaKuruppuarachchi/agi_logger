@@ -36,22 +36,22 @@ topics:
     name: /fmu/out/sensor_combined
     type: px4_msgs/msg/SensorCombined
   px4_imu_processed:
-    name: /drone0/px4_imu
+    name: /drone0/px4/imu
     type: sensor_msgs/msg/Imu
   LIO_odometry:
-    name: /drone0/adaptive_lio/state/odom
+    name: /drone0/agiptive_liom/state/odom
     type: nav_msgs/msg/Odometry
   LIO_path:
-    name: /drone0/adaptive_lio/odometry_path
+    name: /drone0/agiptive_liom/odometry_path
     type: nav_msgs/msg/Path
   LIO_sparce_cloud:
-    name: /drone0/adaptive_lio/scan_sparce
+    name: /drone0/agiptive_liom/scan_sparse
     type: sensor_msgs/msg/PointCloud2
   LIO_map_cloud:
-    name: /drone0/adaptive_lio/map_cloud
+    name: /drone0/agiptive_liom/map
     type: sensor_msgs/msg/PointCloud2
   LIO_dence_cloud:
-    name: /drone0/adaptive_lio/scan
+    name: /drone0/agiptive_liom/scan
     type: sensor_msgs/msg/PointCloud2
   gps_global:
     name: /fmu/out/vehicle_gps_position
@@ -63,7 +63,7 @@ topics:
     name: /fmu/out/vehicle_control_mode
     type: px4_msgs/msg/VehicleControlMode
   vehicle_status:
-    name: /fmu/out/vehicle_status
+    name: /fmu/out/vehicle_status_v1
     type: px4_msgs/msg/VehicleStatus
   inflated_voxel_map:
     name: /occupancy_map/inflated_voxel_map

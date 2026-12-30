@@ -4,10 +4,12 @@
 Starts the agi_logger autostart node on an isolated ROS domain. A fake vehicle publishes
 /fmu/out/vehicle_status_v1 (disarmed → armed for --armed-s → disarmed), odometry at 100 Hz,
 /drone0/auto/status at 10 Hz, JPEG camera frames at 15 Hz and some /rosout warnings. A dummy
-"agipix_auto" process carries a mission file on its command line.
+"agipix_auto" process carries a mission file on its command line. The odometry pauses once for 1 s in flight, and
+`agi-logger check` runs while disarmed.
 
 Then it checks the session folder: manifest closed and complete, mission config copied, flight and
-diagnostic MCAPs readable, per-topic rate limits, thumbnails, health and rosout filter.
+diagnostic MCAPs readable, per-topic rate limits, thumbnails, health and rosout filter, and that the data-health
+verdict names the odometry gap and nothing else.
 
   python3 tests/integration/arm_cycle_check.py [--armed-s 12] [--keep]
 """
@@ -23,6 +25,8 @@ import time
 from pathlib import Path
 
 import yaml
+
+ODOM_PAUSE = (600, 700)  # loop steps of 10 ms
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -89,7 +93,7 @@ def fake_vehicle(armed_s: float, work: Path, crash=None) -> None:
     import numpy as np
     import rclpy
     from nav_msgs.msg import Odometry
-    from px4_msgs.msg import VehicleStatus
+    from px4_msgs.msg import BatteryStatus, VehicleLocalPosition, VehicleStatus
     from rcl_interfaces.msg import Log
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import CompressedImage
@@ -99,15 +103,19 @@ def fake_vehicle(armed_s: float, work: Path, crash=None) -> None:
     n = rclpy.create_node("fake_vehicle")
     be = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
     p_status = n.create_publisher(VehicleStatus, "/fmu/out/vehicle_status_v1", be)
+    p_pos = n.create_publisher(VehicleLocalPosition, "/fmu/out/vehicle_local_position_v1", be)
+    p_bat = n.create_publisher(BatteryStatus, "/fmu/out/battery_status_v1", be)
     p_odom = n.create_publisher(Odometry, "/drone0/agiptive_liom/state/odom", be)
     p_auto = n.create_publisher(String, "/drone0/auto/status", 10)
     p_cam = n.create_publisher(CompressedImage, "/drone0/camera/image/compressed", be)
     p_log = n.create_publisher(Log, "/rosout", 10)
     img = (np.random.default_rng(0).random((480, 640, 3)) * 255).astype(np.uint8)
     jpg = cv2.imencode(".jpg", img)[1].tobytes()
+    check = subprocess.Popen([sys.executable, "-m", "agi_logger", "--config", str(work / "configs.yaml"), "check",
+                              "--seconds", "3"], cwd=str(REPO), stdout=open(work / "check.log", "w"), stderr=subprocess.STDOUT)
     t0 = time.time()
     k = 0
-    phases = [(3.0, False), (armed_s, True), (6.0, False)]
+    phases = [(4.0, False), (armed_s, True), (6.0, False)]
     for dur, armed in phases:
         end = time.time() + dur
         while time.time() < end:
@@ -115,14 +123,19 @@ def fake_vehicle(armed_s: float, work: Path, crash=None) -> None:
                 st = VehicleStatus()
                 st.arming_state = VehicleStatus.ARMING_STATE_ARMED if armed else VehicleStatus.ARMING_STATE_DISARMED
                 p_status.publish(st)
-            p_odom.publish(Odometry())
-            if k % 10 == 0:
+            if not ODOM_PAUSE[0] <= k < ODOM_PAUSE[1]:
+                p_odom.publish(Odometry())
+            if k % 2 == 0:
+                p_pos.publish(VehicleLocalPosition())
+            if k % 100 == 0:
+                p_bat.publish(BatteryStatus())
+            if k % 5 == 0:
                 p_auto.publish(String(data=f"phase={'flying' if armed else 'idle'} t={time.time() - t0:.1f}"))
             if k % 7 == 0:
                 p_cam.publish(CompressedImage(format="jpeg", data=jpg))
             if k % 50 == 0:
                 p_log.publish(Log(level=30 if k % 100 == 0 else 20, name="it", msg=f"k={k}"))
-            if armed and crash is not None and k == 800:  # 5 s into the armed phase
+            if armed and crash is not None and k == 800:  # about 4 s into the armed phase
                 crash()
                 crash = None
             if armed and k % 100 == 0:
@@ -130,6 +143,9 @@ def fake_vehicle(armed_s: float, work: Path, crash=None) -> None:
             rclpy.spin_once(n, timeout_sec=0.0)
             time.sleep(0.01)
             k += 1
+    check.wait(timeout=10)
+    with open(work / "check.log", "a") as f:
+        f.write(f"exit code {check.returncode}\n")
     n.destroy_node()
     rclpy.shutdown()
 
@@ -181,6 +197,13 @@ def verify(work: Path, armed_s: float) -> bool:
         st = m["recorders"].get(prof, {})
         check(f"{prof}: recorder stats final, no drops", st.get("final") and
               all(v.get("dropped", 0) == 0 for v in st.get("topics", {}).values()))
+    dh = m.get("data_health") or {}
+    texts = [f"{p['topic']}: {p['text']}" for p in dh.get("problems", [])]
+    check("data health: the odometry gap and nothing else", dh.get("status") == "warning" and len(texts) == 1 and
+          texts[0].startswith("/drone0/agiptive_liom/state/odom: 1 gap"), str(texts))
+    check_log = (work / "check.log").read_text()
+    check("agi-logger check: good before the flight", "Data health: good" in check_log and "exit code 0" in check_log,
+          "" if "Data health: good" in check_log else check_log)
     return all(checks)
 
 

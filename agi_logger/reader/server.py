@@ -1,4 +1,5 @@
-"""Browser log reader for agi_logger flight sessions (stdlib HTTP server + single-page UI, no internet needed).
+"""Optional web page for agi_logger flight sessions (stdlib HTTP server + single-page UI, no internet needed).
+The main UI is the terminal (`agi-logger flights`), which does not need this package; this adds the camera pictures.
 
   python3 -m agi_logger.reader.server [--root <session_path>] [--port 8080] [--host 127.0.0.1]
   agi-logger reader ...                 (same, from the CLI)
@@ -25,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
-from .summary import get_summary, list_sessions
+from ..flight_summary import get_summary, list_sessions
 
 STATIC = Path(__file__).with_name("static")
 _build_lock = threading.Lock()  # one summary build at a time (rosbag2 reader + rclpy deserialisation)
@@ -95,10 +96,10 @@ def make_handler(root: Path):
     return Handler
 
 
-def serve(root: Path, host: str = "127.0.0.1", port: int = 8080) -> None:
+def serve(root: Path, host: str = "127.0.0.1", port: int = 8080, session: str = "") -> None:
     httpd = ThreadingHTTPServer((host, port), make_handler(root))
     shown = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
-    print(f"agi-logger reader: http://{shown}:{port}/  (sessions in {root}; Ctrl-C to stop)")
+    print(f"agi-logger reader: http://{shown}:{port}/{'#' + session if session else ''}  (sessions in {root}; Ctrl-C to stop)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

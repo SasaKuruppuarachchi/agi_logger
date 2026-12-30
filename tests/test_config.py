@@ -77,3 +77,28 @@ def test_resolve_paths(sample_config_path):
     resolved_tcp = resolve_tcp_paths(data, sample_config_path)
     assert Path(resolved_tcp["server"]["file_path"]).is_absolute()
     assert Path(resolved_tcp["client"]["destination_path"]).is_absolute()
+
+
+def test_saving_keeps_comments_and_layout(tmp_path):
+    from agi_logger.config import DEFAULT_CONFIG_PATH
+    original = DEFAULT_CONFIG_PATH.read_text()
+    path = tmp_path / "configs.yaml"
+    path.write_text(original)
+    data = load_raw_config(path)
+    save_raw_config(data, path)
+    assert path.read_text() == original  # nothing changed, nothing touched
+
+    data["agi_logger"]["logger"]["bag_path"] = "/new: path # odd"
+    data["agi_logger"]["logger"]["topics"] = ["/tf", "/a"]
+    data["agi_logger"]["flight_session"]["diagnostic"] = True
+    data["agi_logger"]["flight_session"]["name"] = "test 1"
+    save_raw_config(data, path)
+    assert load_raw_config(path) == data
+    changed = [a for a in path.read_text().splitlines() if a not in original.splitlines()]
+    assert len(changed) <= 6
+    assert path.read_text().count("#") == original.count("#") + 1
+
+    data["agi_logger"]["logger"]["new_key"] = 1  # cannot be done in place: falls back to a full rewrite
+    data["agi_logger"]["logger"]["topics"] = []
+    save_raw_config(data, path)
+    assert load_raw_config(path) == data

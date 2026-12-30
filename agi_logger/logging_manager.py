@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import resolve_logger_paths
+from .system_monitor import pid_alive
 
 
 STATE_DIR = Path.home() / ".agi_logger"
@@ -38,9 +39,7 @@ class RecorderManager:
         state = self._read_state()
         if not state or state.pid <= 0:
             return False
-        try:
-            os.kill(state.pid, 0)
-        except OSError:
+        if not pid_alive(state.pid):
             self._clear_state()
             return False
         return True
@@ -99,13 +98,15 @@ class RecorderManager:
             self._write_metadata(state)
             return state
 
-        process = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        log_path = self._log_path(str(full_bag_path))
+        with open(log_path, "wb") as log_file:
+            process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         state = RecordingState(
             pid=process.pid,
             bag_name=bag_name,
@@ -118,8 +119,10 @@ class RecorderManager:
         time.sleep(0.5)
         if process.poll() is not None:
             self._clear_state()
+            tail = log_path.read_text(errors="replace").strip()[-500:]
             raise RuntimeError(
                 "Recorder exited early. Ensure ROS 2 is sourced and topics exist."
+                + (f" Recorder output ({log_path}): {tail}" if tail else "")
             )
 
         if duration_min > 0:
@@ -144,10 +147,10 @@ class RecorderManager:
             self._clear_state()
             return
 
-        for _ in range(60):
-            if not self.is_recording():
+        for _ in range(300):
+            if not pid_alive(state.pid):
                 break
-            time.sleep(0.5)
+            time.sleep(0.1)
         else:
             try:
                 pgid = os.getpgid(state.pid)
@@ -156,7 +159,16 @@ class RecorderManager:
                 pass
 
         self._write_metadata(state)
+        try:  # what the recorder said belongs to the bag
+            self._log_path(state.bag_path).replace(Path(state.bag_path) / "recorder.log")
+        except OSError:
+            pass
         self._clear_state()
+
+    @staticmethod
+    def _log_path(bag_path: str) -> Path:
+        """Recorder output while it runs: next to the bag, because rosbag2 refuses an existing bag folder."""
+        return Path(bag_path + ".log")
 
     def status(self) -> Optional[RecordingState]:
         return self._read_state()

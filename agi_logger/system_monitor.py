@@ -20,6 +20,21 @@ WARN_RAM_GB = 1.0
 CRITICAL_RAM_GB = 0.3
 
 
+def pid_alive(pid: int) -> bool:
+    """False once the process has exited, also when nobody has reaped it: such a zombie still answers
+    os.kill(pid, 0), so it would look alive forever."""
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except ChildProcessError:  # not our child
+        pass
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state not in "ZX"
+
+
 def get_system_resources(bag_path: str) -> Tuple[float, float, float, float, float, float]:
     """Returns (free_ram_gb, total_ram_gb, ram_pct, free_storage_gb, total_storage_gb, storage_pct)."""
     # RAM calculation

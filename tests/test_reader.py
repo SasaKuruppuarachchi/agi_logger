@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agi_logger.reader import summary
+from agi_logger import flight_summary as summary
 from agi_logger.reader.server import make_handler
 
 

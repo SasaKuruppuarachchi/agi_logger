@@ -113,3 +113,72 @@ def test_profiles_selection(tmp_path, state_dir):
     assert make_manager(tmp_path, profiles=profiles)._profiles() == ["flight"]
     assert make_manager(tmp_path, profiles=profiles, diagnostic=True)._profiles() == ["flight", "diagnostic"]
     assert make_manager(tmp_path, profiles=profiles, flight_log=False)._profiles() == []
+
+
+@pytest.fixture
+def two_logs(tmp_path, state_dir, monkeypatch):
+    """Session whose two recorders are dummy processes; resources are set by the test."""
+    res = dict(ram=8.0, disk=100.0, total=500.0)
+    monkeypatch.setattr(fs, "get_system_resources", lambda p: (res["ram"], 16.0, 50.0, res["disk"], res["total"], 20.0))
+    monkeypatch.setattr(fs.SessionManager, "_spawn_recorder", lambda self, profile: subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True).pid)
+    mgr = make_manager(tmp_path, diagnostic=True, profiles=dict(flight=dict(topics=[]), diagnostic=dict(topics=[])))
+    sdir = mgr.start({})
+    yield mgr, sdir, res
+    mgr.stop()
+
+
+def test_low_disk_stops_the_diagnostic_log_first(two_logs):
+    mgr, sdir, res = two_logs
+    mgr.check_resources()
+    assert set(mgr.recorders) == {"flight", "diagnostic"}
+    res["disk"] = 1.5
+    mgr.check_resources()
+    assert set(mgr.recorders) == {"flight"}
+    assert "diagnostic log stopped early" in json.loads((sdir / "manifest.json").read_text())["logger_events"][0]["text"]
+    res["disk"] = 0.2
+    mgr.check_resources()
+    assert mgr.recorders == {}
+    m = mgr.stop()
+    assert m["data_health"]["status"] == "bad" and len(m["logger_events"]) == 2
+
+
+def test_no_diagnostic_log_when_the_disk_is_low_at_arming(two_logs):
+    mgr, _, res = two_logs
+    mgr.stop()
+    res["disk"] = 1.0
+    time.sleep(1.1)  # session folders are named by the second
+    mgr.start({})
+    assert set(mgr.recorders) == {"flight"}
+    texts = [p["text"] for p in mgr.stop()["data_health"]["problems"] if p["profile"] == "diagnostic"]
+    assert len(texts) == 1 and "diagnostic log not started" in texts[0]
+
+
+def test_low_memory_never_stops_the_flight_log(two_logs):
+    mgr, _, res = two_logs
+    res["ram"] = 0.1
+    mgr.check_resources()
+    assert set(mgr.recorders) == {"flight"}
+
+
+def test_unreadable_disk_stops_nothing(two_logs):
+    mgr, _, res = two_logs
+    res.update(disk=0.0, total=0.0)
+    mgr.check_resources()
+    assert set(mgr.recorders) == {"flight", "diagnostic"}
+
+
+def test_recovery_does_not_signal_a_foreign_process(tmp_path, state_dir):
+    """After a reboot the saved recorder PID can belong to anything."""
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        mgr = make_manager(tmp_path)
+        mgr.start({})
+        mgr.recorders = {"flight": other.pid}
+        mgr._write_state()
+        make_manager(tmp_path).recover_stale()
+        time.sleep(0.3)
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()

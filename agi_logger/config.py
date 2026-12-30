@@ -34,9 +34,42 @@ def load_raw_config(config_path: Path | None = None) -> Dict[str, Any]:
 def save_raw_config(data: Dict[str, Any], config_path: Path | None = None) -> Path:
     path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        yaml.safe_dump(data, handle, sort_keys=False)
+    text = _edit_in_place(path.read_text(encoding="utf-8"), data) if path.exists() else None
+    if text is None:
+        text = yaml.safe_dump(data, sort_keys=False)
+    path.write_text(text, encoding="utf-8")
     return path
+
+
+def _edit_in_place(text: str, data: Dict[str, Any]) -> str | None:
+    """`text` with only the changed values replaced, so that comments and layout stay. None if that does not give
+    exactly `data` (a key was added or removed, an unusual layout): the caller then rewrites the file."""
+    edits = []
+
+    def compare(node: yaml.Node, old: Any, new: Any) -> None:
+        if old == new and type(old) is type(new):
+            return
+        if isinstance(node, yaml.MappingNode) and isinstance(new, dict):
+            for key_node, value_node in node.value:
+                key = yaml.safe_load(key_node.value) if key_node.tag != "tag:yaml.org,2002:str" else key_node.value
+                compare(value_node, old[key], new[key])
+            return
+        start, end = node.start_mark.index, node.end_mark.index
+        if isinstance(node, yaml.SequenceNode) and not node.flow_style and new:
+            end = node.value[-1].end_mark.index
+            items = [yaml.safe_dump(x, default_flow_style=True, width=10**6).split("\n")[0] for x in new]
+            value = ("\n" + " " * node.start_mark.column).join(f"- {x}" for x in items)
+        else:
+            value = yaml.safe_dump(new, default_flow_style=True, width=10**6).split("\n")[0]
+        edits.append((start, end, value))
+
+    try:
+        compare(yaml.compose(text, yaml.SafeLoader), yaml.safe_load(text), data)
+        for start, end, value in sorted(edits, reverse=True):
+            text = text[:start] + value + text[end:]
+        return text if yaml.safe_load(text) == data else None
+    except (yaml.YAMLError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def get_config_section(config: Dict[str, Any], *keys: str) -> Dict[str, Any]:

@@ -2,9 +2,10 @@
 
 Runs as its own process (started and stopped by the flight session), so nothing in it can block
 the flight stack or the session logic:
-- ROS callbacks only take the serialized message, apply the per-topic rate limit and push it to a
-  bounded queue. When the queue is full the message is dropped and counted; the callback never
-  waits.
+- The reading loop drains every subscription each 10 ms (topic_tap.py), checks the timing rules, applies the
+  per-topic rate limit and pushes the serialized message to a bounded queue. When the queue is full the message
+  is dropped and counted; the loop never waits. Messages are stored with their send time, so a short stall of
+  this process neither loses nor shifts them (limits: README, "Robust").
 - A writer thread drains the queue into a rosbag2 MCAP writer with small zstd chunks, split into
   complete segments every `segment_s` (10 s). A crash or power loss costs at most the open segment;
   its finished chunks are salvaged when the session is closed (`mcap recover`, `ros2 bag reindex`).
@@ -14,7 +15,7 @@ the flight stack or the session logic:
 - `/rosout` can be filtered by level (`min_level`, e.g. 30 = WARN).
 - `/agi_logger/health` (std_msgs/String JSON): CPU load, RAM, disk, temperature every
   `health_period_s`.
-- Per-topic counts (written, throttled, dropped) go to `<out>/../recorder_<profile>_stats.json`
+- Per-topic counts (written, throttled, dropped, overflow) and timing (rate, worst gap, rule violations) go to `<out>/../recorder_<profile>_stats.json`
   every few seconds and at exit.
 
   python3 -m agi_logger.flight_recorder --out <session>/flight_log --profile flight --config cfg/configs.yaml
@@ -32,29 +33,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import rclpy
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
 from rosidl_runtime_py.utilities import get_message
 import rosbag2_py
 
 from .config import load_raw_config
+from .data_health import topic_specs
 from .system_monitor import get_system_resources
+from .topic_tap import POLL_S, TopicTap
 
 HEALTH_TOPIC = "/agi_logger/health"
 QUEUE_MAX = 20000
-
-
-def topic_specs(profile_cfg: Any, namespace: str) -> List[Dict[str, Any]]:
-    """Normalise a profile's topic list: entries are a topic string or a dict with `topic` and options.
-    `{ns}` in a topic is replaced by the drone namespace."""
-    specs = []
-    for entry in (profile_cfg or {}).get("topics", []):
-        spec = {"topic": entry} if isinstance(entry, str) else dict(entry)
-        spec["topic"] = str(spec["topic"]).replace("{ns}", namespace)
-        spec.setdefault("max_hz", 0.0)
-        specs.append(spec)
-    return specs
 
 
 def _atomic_json(path: Path, data: Dict[str, Any]) -> None:
@@ -73,13 +62,10 @@ def _cpu_temp_c() -> Optional[float]:
     return max(temps) if temps else None
 
 
-class FlightRecorder(Node):
+class FlightRecorder(TopicTap):
     def __init__(self, out_dir: Path, profile: str, specs: List[Dict[str, Any]], health_period_s: float,
                  stats_path: Path, segment_s: float = 10.0, chunk_bytes: int = 32768) -> None:
-        super().__init__(f"agi_logger_{profile}_recorder")
-        self._specs = {s["topic"]: s for s in specs}
-        self._subs: Dict[str, Any] = {}
-        self._types: Dict[str, str] = {}
+        super().__init__(f"agi_logger_{profile}_recorder", specs)
         self._last_rx: Dict[str, float] = {}
         self._stats = collections.defaultdict(lambda: {"written": 0, "throttled": 0, "dropped": 0, "filtered": 0})
         self._queue: collections.deque = collections.deque()
@@ -90,6 +76,8 @@ class FlightRecorder(Node):
         self._profile = profile
         self._health_period = health_period_s
         self._created: set = set()
+        self._started = time.time()
+        self._end: Optional[Any] = None
 
         # Small zstd chunks and 10 s segments: the MCAP writer keeps a whole chunk in memory, so with the
         # default multi-MB chunks a low-rate flight log would reach the disk only at close. Every finished
@@ -105,49 +93,29 @@ class FlightRecorder(Node):
         )
         self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
         self._writer_thread.start()
-        self._discover()
-        self.create_timer(1.0, self._discover)
         self.get_logger().info(f"flight recorder '{profile}' -> {out_dir} ({len(specs)} topics configured)")
 
-    # ------------------------------------------------------------------ subscriptions (ROS thread)
-    def _discover(self) -> None:
-        graph = dict(self.get_topic_names_and_types())
-        for topic, spec in self._specs.items():
-            if topic in self._subs or topic not in graph or not graph[topic]:
-                continue
-            type_name = graph[topic][0]
-            try:
-                msg_cls = get_message(type_name)
-            except (AttributeError, ModuleNotFoundError, ValueError) as exc:
-                self.get_logger().warn(f"cannot record {topic} ({type_name}): {exc}")
-                self._subs[topic] = None
-                continue
-            if spec.get("latched"):
-                qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                                 history=HistoryPolicy.KEEP_LAST, depth=int(spec.get("depth", 10)))
-            else:
-                qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE,
-                                 history=HistoryPolicy.KEEP_LAST, depth=int(spec.get("depth", 50)))
-            self._types[topic] = type_name
-            self._subs[topic] = self.create_subscription(
-                msg_cls, topic, lambda data, t=topic: self._on_msg(t, data), qos, raw=True)
-            self.get_logger().info(f"recording {topic} [{type_name}]")
-
-    def _on_msg(self, topic: str, data: bytes) -> None:
-        now = time.time()
-        spec = self._specs[topic]
+    # ------------------------------------------------------------------ reading loop
+    def on_messages(self, topic: str, batch: List[Any]) -> None:
+        spec, stats = self._specs[topic], self._stats[topic]
         period = 1.0 / spec["max_hz"] if spec.get("max_hz") else 0.0
         if spec.get("thumbnail"):
             period = max(period, 1.0 / float(spec["thumbnail"].get("max_hz", 1.0)))
-        if period and now - self._last_rx.get(topic, 0.0) < period:
-            self._stats[topic]["throttled"] += 1
-            return
-        self._last_rx[topic] = now
+        keep = batch
+        if period:
+            keep, last = [], self._last_rx.get(topic, 0.0)
+            for item in batch:
+                if 0.0 <= item[1] - last < period:  # negative: the clock was set back
+                    stats["throttled"] += 1
+                else:
+                    last = item[1]
+                    keep.append(item)
+            self._last_rx[topic] = last
         with self._lock:
-            if len(self._queue) >= QUEUE_MAX:
-                self._stats[topic]["dropped"] += 1
-                return
-            self._queue.append((topic, bytes(data), int(now * 1e9)))
+            room = QUEUE_MAX - len(self._queue)
+            self._queue.extend((topic, data, int(stamp * 1e9)) for data, stamp in keep[:max(room, 0)])
+        if len(keep) > room:
+            stats["dropped"] += len(keep) - max(room, 0)
 
     # ------------------------------------------------------------------ writer thread
     def _ensure_topic(self, name: str, type_name: str) -> None:
@@ -238,13 +206,16 @@ class FlightRecorder(Node):
 
     # ------------------------------------------------------------------ shutdown
     def dump_stats(self, final: bool = False) -> None:
-        stats = {t: dict(v) for t, v in self._stats.items()}
+        now, offset = self._end or self.clock()
+        stats = {t: dict(v, overflow=self._overflow.get(t, 0), timing=self._timing[t].snapshot(now, offset))
+                 for t, v in list(self._stats.items())}
         _atomic_json(self._stats_path, dict(profile=self._profile, out=str(self._out_dir), final=final,
-                                            updated=time.time(), subscribed=sorted(t for t, s in self._subs.items() if s),
+                                            started=self._started, updated=time.time(), subscribed=sorted(t for t, s in self._subs.items() if s),
                                             missing=sorted(t for t in self._specs if t not in self._subs),
                                             topics=stats))
 
     def close(self, timeout_s: float = 10.0) -> None:
+        self._end = self.clock()
         self._stop.set()
         self._writer_thread.join(timeout=timeout_s)
         del self._writer  # closes the MCAP (footer, index)
@@ -277,7 +248,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         signal.signal(sig, lambda *_: stop.set())
     try:
         while not stop.is_set() and rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.2)
+            node.poll()
+            stop.wait(POLL_S)
+        node.poll()  # what is still queued
     finally:
         node.close()
         node.destroy_node()
